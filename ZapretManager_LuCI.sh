@@ -8,13 +8,15 @@ ZM_INST_MODE="${1:-}"
 GREEN="\033[1;32m"; CYAN="\033[1;36m"; YELLOW="\033[1;33m"; MAGENTA="\033[1;35m"; NC="\033[0m"
 case "$ZM_INST_MODE" in
 	''|flash) ;;
+	compact)
+		[ -e /www/cgi-bin/luci ] || { echo 'compact требует установленный LuCI'; exit 1; } ;;
 	ram|light|pc)
 		_zmi_e=""
 		[ "$(df -kP /tmp 2>/dev/null | awk 'NR == 2 { print $4 + 0 }')" -ge 12288 ] 2>/dev/null || _zmi_e="нужно хотя бы 12 МБ свободной оперативной памяти в /tmp"
 		for _zmi_s in main zmweb; do [ "$(uci -q get "uhttpd.$_zmi_s.no_symlinks" 2>/dev/null)" = 1 ] && _zmi_e="веб-сервер uhttpd настроен не открывать файлы по ссылкам (no_symlinks) — из памяти панель не откроется"; done
 		[ "$ZM_INST_MODE" = light ] && { command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 || _zmi_e="на роутере нет tar или gzip — без них архив страниц не собрать"; }
 		if [ -n "$_zmi_e" ]; then echo -e "${YELLOW}Панель в оперативную память не поставить: $_zmi_e.${NC}"; echo -e "${YELLOW}Запустите установщик без «$ZM_INST_MODE» — панель встанет на флеш.${NC}"; exit 1; fi ;;
-	*) echo -e "${YELLOW}Не понял «$ZM_INST_MODE». Можно: flash — на флеш, light — в память с архивом на флеше, ram — в память до перезагрузки${NC}"; exit 1 ;;
+	*) echo -e "${YELLOW}Не понял «$ZM_INST_MODE». Можно: compact — только LuCI, flash — на флеш, light — архив на флеше, ram — до перезагрузки${NC}"; exit 1 ;;
 esac
 
 _zmi_say() { echo -e "${CYAN}==>${NC} $*"; }
@@ -43,6 +45,9 @@ _zmi_pkg() {
 clear 2>/dev/null || true
 echo -e "${MAGENTA}Zapret Manager для LuCI и Web $ZM_NEW_VER — установка${NC}\n"
 _zmi_say "Проверяем, что панель сейчас ничем не занята"
+if [ -f /tmp/zapret-manager-luci/warp-lite/active ] || [ -d /tmp/zapret-manager-luci/warp-lite/lock ]; then
+	echo 'Сначала выключите WARP в LuCI.'; exit 1
+fi
 
 for _zm_pid in /tmp/zapret-manager-luci/*.pid; do
 	[ -f "$_zm_pid" ] || continue
@@ -106,7 +111,7 @@ elif [ "$ZM_INST_MODE" = light ]; then
 	mkdir -p /opt/zapret-manager-luci/state
 	echo light > /opt/zapret-manager-luci/state/ui.ram
 	_zmi_uim=light
-elif [ "$ZM_INST_MODE" = flash ] && [ -n "$_zmi_uim" ]; then
+elif { [ "$ZM_INST_MODE" = flash ] || [ "$ZM_INST_MODE" = compact ]; } && [ -n "$_zmi_uim" ]; then
 	_zmi_step "Панель была в оперативной памяти — ставим её обычно, на флеш"
 	for _zm_p in $_zmi_uip /opt/zapret-manager-luci/backend.sh /opt/zapret-manager-luci/netshift.uc; do [ -L "$_zm_p" ] && rm -f "$_zm_p"; done
 	[ -x /etc/init.d/zm-ui ] && /etc/init.d/zm-ui disable >/dev/null 2>&1 || true
@@ -159,6 +164,7 @@ _zm_zskip_fp() (
 	for n in $ZSKIP_SVC; do [ -d "/sys/fs/cgroup/services/$n" ] && set -- $(ls -id "/sys/fs/cgroup/services/$n" 2>/dev/null) && echo "svc $n $1"; done
 )
 if [ "$1" = zm_watch ]; then
+	[ ! -f /opt/zapret-manager-luci/state/compact ] || exit 0
 	[ -z "$ZM_WATCH_FORCE" ] && [ -f /opt/zapret-manager-luci/state/watch.off ] && exit 0
 	mkdir -p /tmp/zapret-manager-luci 2>/dev/null; : > /tmp/zapret-manager-luci/watch.last 2>/dev/null
 	_zw_idle() {
@@ -3910,6 +3916,7 @@ _zpg_log_diff() {
 	return 0
 }
 _zpg_enforce() {
+	[ ! -f "$ZM_STATE_DIR/compact" ] || return 0
 	local id keep="" ch=""
 	[ -s "$ZPG_OFF" ] || return 0
 	for id in $(_zpg_offlist); do
@@ -5220,6 +5227,7 @@ _zm_stats_total() { sed -n 's/.*"total":\([0-9]*\).*/\1/p' "$1" 2>/dev/null | he
 _zm_stats_cached() {
 	_zm_stats_on || { echo null; return 0; }
 	local f="$JOBS_DIR/stats.json" t
+	[ ! -f "$ZM_STATE_DIR/compact" ] || { echo 0; return 0; }
 	t="$(_zm_stats_total "$f")"
 	if [ ! -e "$ZM_STATS_MARK" ] && _zm_stats_due "$JOBS_DIR/stats.me.json" 0; then
 		( zm_stats_hit ) >/dev/null 2>&1 </dev/null &
@@ -5688,7 +5696,7 @@ _ver_gh_latest() {
 VER_MODE_FILE="$ZM_STATE_DIR/ver.mode"
 VER_CRON_TAG="# zm-versions"
 _ver_mode() { case "$(cat "$VER_MODE_FILE" 2>/dev/null)" in open) echo open ;; button) echo button ;; *) echo day ;; esac; }
-_ver_bg() { [ ! -f "$ZM_STATE_DIR/watch.off" ]; }
+_ver_bg() { [ ! -f "$ZM_STATE_DIR/watch.off" ] && [ ! -f "$ZM_STATE_DIR/compact" ]; }
 VER_EVERY_FILE="$ZM_STATE_DIR/ver.every"
 VER_TIME_FILE="$ZM_STATE_DIR/ver.time"
 AU_WHEN_FILE="$ZM_STATE_DIR/au.when"
@@ -11943,6 +11951,9 @@ zm_autoclean() {
 }
 
 system_uninstall_panel() {
+	if [ -f /tmp/zapret-manager-luci/warp-lite/active ] || [ -d /tmp/zapret-manager-luci/warp-lite/lock ]; then
+		echo '{"error":"Сначала выключите WARP"}'; return 1
+	fi
 	local script="/tmp/zm_uninstall_panel.sh" j
 	if [ -z "$ZM_PG_SELF" ] && j="$(_zm_busy_job)"; then
 		printf '{"error":"%s"}\n' "$(esc "идёт операция «$j» — дождитесь её окончания и удалите панель")"
@@ -23644,6 +23655,7 @@ _test_yt_extra() {
 }
 
 do_test_run() {
+	[ ! -f /tmp/zapret-manager-luci/warp-lite/active ] || { echo 'WARP включён — тест Zapret пропущен'; return 1; }
 	local rc up=""
 	pgrep -f "/opt/zapre[t]/" >/dev/null 2>&1 && up=1
 	case "$1: $2 " in
@@ -23854,6 +23866,9 @@ _do_test_run_core() {
 
 test_action() {
 	local action="$1" mode="$2" doms="" d h x="-"
+	case "$action" in start|auto_run)
+		[ ! -f /tmp/zapret-manager-luci/warp-lite/active ] || { echo '{"error":"Выключите WARP перед тестом Zapret"}'; return 1; } ;;
+	esac
 	case "$action" in
 		start)
 			case "$mode" in
@@ -24248,6 +24263,7 @@ test_auto_set() {
 }
 
 test_auto_tick() {
+	[ ! -f /tmp/zapret-manager-luci/warp-lite/active ] || return 0
 	[ -x /etc/init.d/zapret ] && [ -f "$CONF" ] || return 0
 	pgrep -f "/opt/zapre[t]/" >/dev/null 2>&1 || return 0
 	[ "$(date +%Y)" -ge 2024 ] 2>/dev/null || return 0
@@ -24352,6 +24368,7 @@ _zt_sync() {
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/autoupd.sh" << 'ZM_INSTALLER_EOF'
 do_autobest() {
+	[ ! -f /tmp/zapret-manager-luci/warp-lite/active ] || { echo 'WARP включён — тест Zapret пропущен'; return 1; }
 	local rc=0 up=""
 	pgrep -f "/opt/zapre[t]/" >/dev/null 2>&1 && up=1
 	ZA_IN=1
@@ -37150,7 +37167,9 @@ _awg_conf_kv() {
 }
 
 do_awg_create() {
-	local name="$1" route="$2" fw="$3" f="$AWG_DIR/pending.conf" kv="$AWG_RUN/kv" priv pub psk addr a allowed ep host port keep mtu v p zone w=0 age foreign=""
+	local name="$1" route="$2" fw="$3" f="$AWG_DIR/pending.conf" kv="$AWG_RUN/kv" priv pub psk addr a allowed ep host port keep mtu v p zone w=0 age foreign="" managed="${5:-}"
+	[ -z "$4" ] || { f="$4"; kv="${4%/*}/parsed"; }
+	mkdir -p "$AWG_RUN"
 	echo create > "$AWG_RUN/phase"
 	[ -s "$f" ] || { echo "ОШИБКА: нет конфигурации"; return 1; }
 	_awg_installed || { echo "ОШИБКА: сначала установите AmneziaWG"; return 1; }
@@ -37169,47 +37188,66 @@ do_awg_create() {
 	[ -n "$(uci -q get "network.$name")" ] && ! _awg_owned "$name" && foreign=1
 	uci -q delete "network.$name"
 	for p in $(uci -q -X show network | sed -n "s/^network\.\([^.=]*\)=amneziawg_$name\$/\1/p"); do uci -q delete "network.$p"; done
-	uci set "network.$name=interface"
-	uci set "network.$name.proto=amneziawg"
-	uci set "network.$name.private_key=$priv"
+	uci set "network.$name=interface" || return 1
+	uci set "network.$name.proto=amneziawg" || return 1
+	if [ -n "$managed" ]; then
+		uci set "network.$name.auto=0" &&
+		uci set "network.$name.zm_compact=1" &&
+		uci set "network.$name.zm_compact_v6=$managed" || return 1
+	fi
+	uci set "network.$name.private_key=$priv" || return 1
 	for a in $(echo "$addr" | tr ',' ' '); do
 		case "$a" in */*) ;; *:*) a="$a/128" ;; *) a="$a/32" ;; esac
-		uci add_list "network.$name.addresses=$a"
+		uci add_list "network.$name.addresses=$a" || return 1
 	done
-	uci set "network.$name.mtu=${mtu:-1280}"
+	uci set "network.$name.mtu=${mtu:-1280}" || return 1
 	_awg_iface_set "$f" "$name"
 	if ! _awg_new_ok && [ -n "$(_awg_cv "$kv" interface randomtrailers)$(_awg_cv "$kv" interface disablecookies)" ]; then
 		echo "   AmneziaWG на роутере старше 3.1 — RandomTrailers и DisableCookies он не знает и пропустит. Туннель будет работать и без них"
 	fi
-	p="$(uci add network "amneziawg_$name")"
-	uci set "network.$p.description=$name"
-	uci set "network.$p.public_key=$pub"
-	[ -n "$psk" ] && uci set "network.$p.preshared_key=$psk"
-	for a in $(echo "${allowed:-0.0.0.0/0, ::/0}" | tr ',' ' '); do uci add_list "network.$p.allowed_ips=$a"; done
-	uci set "network.$p.endpoint_host=$host"
-	uci set "network.$p.endpoint_port=${port:-51820}"
-	uci set "network.$p.persistent_keepalive=${keep:-25}"
-	uci set "network.$p.route_allowed_ips=$route"
-	uci commit network
-	[ -n "$foreign" ] || grep -qxF "$name" "$AWG_DIR/owned" 2>/dev/null || echo "$name" >> "$AWG_DIR/owned"
+	p="$(uci add network "amneziawg_$name")" || return 1
+	uci set "network.$p.description=$name" || return 1
+	uci set "network.$p.public_key=$pub" || return 1
+	[ -z "$psk" ] || uci set "network.$p.preshared_key=$psk" || return 1
+	for a in $(echo "${allowed:-0.0.0.0/0, ::/0}" | tr ',' ' '); do
+		if [ -n "$managed" ]; then
+			case "$a" in
+				0.0.0.0/0) uci add_list "network.$p.allowed_ips=0.0.0.0/1" && uci add_list "network.$p.allowed_ips=128.0.0.0/1" || return 1; continue ;;
+				::/0) uci add_list "network.$p.allowed_ips=::/1" && uci add_list "network.$p.allowed_ips=8000::/1" || return 1; continue ;;
+			esac
+		fi
+		uci add_list "network.$p.allowed_ips=$a" || return 1
+	done
+	uci set "network.$p.endpoint_host=$host" || return 1
+	uci set "network.$p.endpoint_port=${port:-51820}" || return 1
+	uci set "network.$p.persistent_keepalive=${keep:-25}" || return 1
+	uci set "network.$p.route_allowed_ips=$route" || return 1
+	[ -n "$managed" ] || uci commit network || return 1
+	[ -n "$managed$foreign" ] || grep -qxF "$name" "$AWG_DIR/owned" 2>/dev/null || echo "$name" >> "$AWG_DIR/owned"
 
 	if [ "$fw" = 1 ]; then
 		zone="$(echo "$name" | cut -c1-11)"
 		_awg_say "Создаём зону firewall «$zone» — устройства сети смогут ходить в туннель"
 		uci -q delete "firewall.zmawg_$name"; uci -q delete "firewall.zmawg_${name}_fwd"
-		uci set "firewall.zmawg_$name=zone"
-		uci set "firewall.zmawg_$name.name=$zone"
-		uci add_list "firewall.zmawg_$name.network=$name"
-		uci set "firewall.zmawg_$name.input=REJECT"
-		uci set "firewall.zmawg_$name.output=ACCEPT"
-		uci set "firewall.zmawg_$name.forward=REJECT"
-		uci set "firewall.zmawg_$name.masq=1"
-		uci set "firewall.zmawg_$name.mtu_fix=1"
-		uci set "firewall.zmawg_${name}_fwd=forwarding"
-		uci set "firewall.zmawg_${name}_fwd.src=$(_zm_lan_zone)"
-		uci set "firewall.zmawg_${name}_fwd.dest=$zone"
-		uci commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		uci set "firewall.zmawg_$name=zone" || return 1
+		uci set "firewall.zmawg_$name.name=$zone" || return 1
+		uci add_list "firewall.zmawg_$name.network=$name" || return 1
+		uci set "firewall.zmawg_$name.input=REJECT" || return 1
+		uci set "firewall.zmawg_$name.output=ACCEPT" || return 1
+		uci set "firewall.zmawg_$name.forward=REJECT" || return 1
+		uci set "firewall.zmawg_$name.masq=1" || return 1
+		uci set "firewall.zmawg_$name.mtu_fix=1" || return 1
+		uci set "firewall.zmawg_${name}_fwd=forwarding" || return 1
+		uci set "firewall.zmawg_${name}_fwd.src=$(_zm_lan_zone)" || return 1
+		uci set "firewall.zmawg_${name}_fwd.dest=$zone" || return 1
+		if [ "$managed" = 1 ]; then uci set "firewall.zmawg_$name.masq6=1" || return 1; fi
+		uci commit firewall || return 1
+		[ -n "$managed" ] || /etc/init.d/firewall reload >/dev/null 2>&1
+	fi
+	if [ -n "$managed" ]; then
+		uci commit network && ubus call network reload >/dev/null 2>&1 &&
+			/etc/init.d/firewall reload >/dev/null 2>&1
+		return $?
 	fi
 	[ "$route" = 1 ] && echo "!! Весь трафик роутера пойдёт через $name. Упадёт туннель — пропадёт интернет"
 	_awg_say "Поднимаем $name"
@@ -37418,12 +37456,211 @@ _awg_delete() {
 _awg_check_name() {
 	_zm_re "$1" '^[a-z][a-z0-9_]{0,10}$' || { echo '{"error":"имя: латиница в нижнем регистре, цифры и _, начинается с буквы, до 11 символов"}'; return 1; }
 	_awg_is_steer "$1" && { echo '{"error":"имена zmwarp заняты туннелями Steer"}'; return 1; }
-	case "$1" in lan|wan|wan6|loopback) echo '{"error":"это имя занято системным интерфейсом"}'; return 1 ;; esac
+	case "$1" in lan|wan|wan6|loopback|zmwarplite) echo '{"error":"это имя занято системным интерфейсом"}'; return 1 ;; esac
 	return 0
+}
+
+# Compact mode owns only this interface. Zapret stays running for immediate fallback.
+_zml_name=zmwarplite
+_zml_run=/tmp/zapret-manager-luci/warp-lite
+_zml_flag=/opt/zapret-manager-luci/state/compact
+_zml_cron='# zm-warp-lite'
+
+_zml_owned() {
+	[ "$(uci -q get "network.$_zml_name.proto")" = amneziawg ] &&
+	[ "$(uci -q get "network.$_zml_name.zm_compact")" = 1 ]
+}
+
+_zml_probe() {
+	local dev info
+	info="$(ifstatus "$_zml_name" 2>/dev/null)" || return 1
+	dev="$(printf '%s' "$info" | jsonfilter -e '@.l3_device')"
+	[ -n "$dev" ] && [ "$(printf '%s' "$info" | jsonfilter -e '@.up')" = true ] || return 1
+	ip -4 route get 1.1.1.1 2>/dev/null | grep -Fq " dev $dev " || return 1
+	ping -4 -I "$dev" -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || return 1
+	nft list chain inet fw4 forward_zmwarplite >/dev/null 2>&1 || return 1
+	if [ "$(uci -q get "network.$_zml_name.zm_compact_v6")" = 1 ]; then
+		ip -6 route get 2606:4700:4700::1111 2>/dev/null | grep -Fq " dev $dev " &&
+			ping -6 -I "$dev" -c 1 -W 2 2606:4700:4700::1111 >/dev/null 2>&1
+	else
+		! _zml_native_v6
+	fi
+}
+
+_zml_native_v6() { ip -6 route show table all 2>/dev/null | grep -q '^default '; }
+_zml_link_exists() { [ -e "/sys/class/net/$_zml_name" ]; }
+_zml_zapret_running() { pgrep -f '/opt/zapre[t]/' >/dev/null 2>&1; }
+_zml_start_zapret() { /etc/init.d/zapret start >/dev/null 2>&1; }
+
+_zml_down() {
+	local reason="$1" i=0
+	_zml_owned || return 1
+	ifdown "$_zml_name" >/dev/null 2>&1 || { _zml_link_exists && return 1; }
+	# netifd teardown can be asynchronous. Don't signal fallback before routes are withdrawn.
+	while _zml_link_exists; do
+		[ "$i" -lt 5 ] || return 1
+		sleep 1; i=$((i + 1))
+	done
+	if ! _zml_zapret_running; then
+		_zml_start_zapret || logger -t zapret-manager 'WARP Lite: не удалось запустить Zapret'
+	fi
+	printf '%s\n' "$reason" > "$_zml_run/state"
+	rm -f "$_zml_run/active" "$_zml_run/miss"
+	return 0
+}
+
+_zml_cron_ready() { grep -qF "$_zml_cron" /etc/crontabs/root 2>/dev/null && pidof crond >/dev/null 2>&1; }
+
+_zml_up() {
+	local i=0
+	_zml_owned || { _zml_error 'Сначала загрузите .conf'; return 1; }
+	_zml_cron_ready || {
+		_zml_error 'Не работает расписание отката (cron)'; return 1;
+	}
+	_zml_zapret_running || {
+		_zml_error 'Для возврата при сбое сначала запустите Zapret'; return 1;
+	}
+	_test_running && { _zml_error 'Дождитесь окончания теста Zapret'; return 1; }
+	[ -f "$_zml_run/active" ] && { echo '{"ok":true}'; return 0; }
+	if [ "$(uci -q get "network.$_zml_name.zm_compact_v6")" != 1 ] &&
+		_zml_native_v6; then
+		_zml_error 'На роутере есть маршрут IPv6, а профиль AWG только IPv4'; return 1
+	fi
+	: > "$_zml_run/active" || return 1
+	if _test_running; then
+		rm -f "$_zml_run/active"
+		_zml_error 'Дождитесь окончания теста Zapret'; return 1
+	fi
+	if ifup "$_zml_name" >/dev/null 2>&1; then
+		while [ "$i" -lt 4 ]; do
+			if _zml_probe; then
+				printf 'on\n' > "$_zml_run/state"
+				echo '{"ok":true}'
+				return 0
+			fi
+			i=$((i + 1)); sleep 1
+		done
+	fi
+	if _zml_down fallback; then
+		_zml_error 'WARP не ответил: возвращён обычный маршрут с Zapret'
+	else
+		_zml_error 'Не удалось выключить WARP; cron повторит попытку'
+		printf '2\n' > "$_zml_run/miss"
+	fi
+	return 1
+}
+
+_zml_tick() {
+	local n
+	[ -f "$_zml_run/active" ] || return 0
+	n="$(cat "$_zml_run/miss" 2>/dev/null)"
+	case "$n" in 1|2) ;; *) n=0 ;; esac
+	if [ "$n" != 2 ] && _zml_probe; then rm -f "$_zml_run/miss"; return 0; fi
+	n=$((n + 1))
+	if [ "$n" -lt 2 ]; then printf '1\n' > "$_zml_run/miss"; return 0; fi
+	printf '2\n' > "$_zml_run/miss"
+	if _zml_down fallback; then logger -t zapret-manager 'WARP Lite: возврат к Zapret'; fi
+}
+
+_zml_error() { printf '{"error":"%s"}\n' "$1"; }
+
+_zml_unlock() {
+	rm -f "$_zml_run/lock/profile" "$_zml_run/lock/kv" "$_zml_run/lock/parsed" "$_zml_run/lock/pid"
+	rmdir "$_zml_run/lock"
+}
+
+_zml_action() (
+	local action="$1" conf="$2" state owner
+	[ -f "$_zml_flag" ] || { _zml_error 'Нужна установка в режиме compact'; return 1; }
+	if [ "$action" = lite_status ]; then
+		state="$(cat "$_zml_run/state" 2>/dev/null)"
+		case "$state" in on|fallback) ;; *) state=off ;; esac
+		[ -d "$_zml_run/lock" ] && state=busy
+		printf '{"state":"%s","ready":%s,"configured":%s,"active":%s}\n' "$state" \
+			"$(_awg_installed && _awg_proto_ok && command -v fw4 >/dev/null 2>&1 && echo true || echo false)" \
+			"$(_zml_owned && echo true || echo false)" \
+			"$([ -f "$_zml_run/active" ] && echo true || echo false)"
+		return 0
+	fi
+	umask 077
+	mkdir -p "$_zml_run" || return 1
+	if ! mkdir "$_zml_run/lock" 2>/dev/null; then
+		# Only cron recovers a dead worker; other actions never remove somebody else's lock.
+		if [ "$action" != lite_tick ]; then _zml_error 'Подождите завершения проверки WARP'; return 1; fi
+		owner="$(cat "$_zml_run/lock/pid" 2>/dev/null)"
+		case "$owner" in ''|*[!0-9]*|0|1) return 1 ;; esac
+		kill -0 "$owner" 2>/dev/null && return 1
+		_zml_unlock && mkdir "$_zml_run/lock" 2>/dev/null || return 1
+	fi
+	trap '_zml_unlock' EXIT
+	printf '%s\n' "$$" > "$_zml_run/lock/pid" || return 1
+	trap 'exit 1' HUP INT TERM
+	case "$action" in
+		lite_import) _zml_import "$conf" ;;
+		lite_up) _zml_up ;;
+		lite_down)
+			_zml_down off || { _zml_error 'Не удалось отключить WARP'; return 1; }
+			echo '{"ok":true}' ;;
+		lite_tick) _zml_tick ;;
+	esac
+)
+
+_zml_import() {
+	local conf="$1" f="$_zml_run/lock/profile" kv="$_zml_run/lock/kv" addr allowed ep mtu ep_port v6=0 key value
+	[ ! -f "$_zml_run/active" ] || { _zml_error 'Сначала выключите WARP'; return 1; }
+	_awg_installed && _awg_proto_ok && command -v fw4 >/dev/null 2>&1 || {
+		_zml_error 'Нужны совместимый AmneziaWG, netifd и firewall4'; return 1;
+	}
+	if uci -q get "network.$_zml_name" >/dev/null && ! _zml_owned; then
+		_zml_error 'Имя zmwarplite занято другим интерфейсом'; return 1
+	fi
+	[ -n "$conf" ] && [ "${#conf}" -le 8192 ] || { _zml_error 'Ожидается .conf до 8 КиБ'; return 1; }
+	printf '%s\n' "$conf" | tr -d '\r' > "$f" || return 1
+	# Only support a single peer and never execute wg-quick hooks from the upload.
+	awk '/^[ \t]*\[/ { gsub(/[ \t]/, ""); sub(/[#;].*$/, ""); s=tolower($0);
+		if (s=="[interface]") i++; else if (s=="[peer]") p++; else exit 1 }
+	END { if (i!=1 || p!=1) exit 1 }' "$f" || { _zml_error 'Нужны по одной секции Interface и Peer'; return 1; }
+	_awg_conf_kv "$f" > "$kv" || return 1
+	for key in 'interface privatekey' 'peer publickey' 'peer presharedkey'; do
+		set -- $key
+		value="$(_awg_cv "$kv" "$1" "$2")"
+		[ "$2" != presharedkey ] || [ -n "$value" ] || continue
+		printf '%s\n' "$value" | grep -qE '^[A-Za-z0-9+/]{43}=$' || { _zml_error 'Некорректный ключ в конфигурации'; return 1; }
+	done
+	addr="$(_awg_cv "$kv" interface address)"
+	allowed="$(_awg_cv "$kv" peer allowedips | tr ',\t' '  ')"
+	ep="$(_awg_cv "$kv" peer endpoint)"; ep_port="${ep##*:}"
+	mtu="$(_awg_cv "$kv" interface mtu)"
+	if ! _awg_valid_ep "$ep" || [ "$ep_port" -lt 1 ] || [ "$ep_port" -gt 65535 ]; then
+		_zml_error 'Некорректный Endpoint'; return 1
+	fi
+	if [ -n "$mtu" ]; then
+		printf '%s\n' "$mtu" | grep -qE '^[0-9]{3,4}$' && [ "$mtu" -ge 1280 ] && [ "$mtu" -le 1500 ] || {
+			_zml_error 'Некорректный MTU (1280–1500)'; return 1;
+		}
+	fi
+	printf '%s\n' "$addr" | tr ',\t ' '\n\n\n' | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$' || {
+		_zml_error 'В Address нужен IPv4'; return 1;
+	}
+	set -f
+	case " $allowed " in *' 0.0.0.0/0 '*) ;; *) _zml_error 'В AllowedIPs нужен маршрут 0.0.0.0/0'; return 1 ;; esac
+	case " $allowed " in *' ::/0 '*)
+		case "$addr" in *:*) v6=1 ;; *) _zml_error 'Для ::/0 нужен IPv6 в Address'; return 1 ;; esac ;;
+	esac
+	[ -z "$(uci changes network)$(uci changes firewall)" ] || { _zml_error 'Сохраните или отмените неприменённые изменения сети и firewall в LuCI'; return 1; }
+	if do_awg_create "$_zml_name" 1 1 "$f" "$v6" >/dev/null 2>&1 && _zml_owned; then
+		printf 'off\n' > "$_zml_run/state"
+		echo '{"ok":true}'
+	else
+		uci -q revert network; uci -q revert firewall
+		_zml_error 'Не удалось сохранить интерфейс AWG'
+		return 1
+	fi
 }
 
 awg_action() {
 	local action="$1" mode="$2" i name route fw conf ep
+	case "$action" in lite_status|lite_import|lite_up|lite_down|lite_tick) _zml_action "$action" "$mode"; return $? ;; esac
 	case "$action" in
 		install|update|remove|gen|create|pick|replace|regen)
 			_job_alive awg && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
@@ -44687,6 +44924,16 @@ chmod 0644 '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json'
 
 mkdir -p /usr/share/luci/menu.d
 chmod 0755 /usr/share/luci/menu.d
+if [ "$ZM_INST_MODE" = compact ]; then
+cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_COMPACT_MENU'
+{
+  "admin/services/zapret-manager": { "title": "Zapret Manager", "order": 60, "action": { "type": "alias", "path": "admin/services/zapret-manager/strategy" } },
+  "admin/services/zapret-manager/strategy": { "title": "Zapret", "order": 10, "action": { "type": "view", "path": "zapret-manager/strategy" } },
+  "admin/services/zapret-manager/doh": { "title": "DNS over HTTPS", "order": 20, "action": { "type": "view", "path": "zapret-manager/doh" } },
+  "admin/services/zapret-manager/awg": { "title": "WARP", "order": 30, "action": { "type": "view", "path": "zapret-manager/awg" } }
+}
+ZM_COMPACT_MENU
+else
 cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 {
 	"admin/services/zapret-manager": {
@@ -44789,6 +45036,7 @@ cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF
 	}
 }
 ZM_INSTALLER_EOF
+fi
 chmod 0644 '/usr/share/luci/menu.d/luci-app-zapret-manager.json'
 
 mkdir -p /www/luci-static/resources/zapret-manager
@@ -48034,6 +48282,7 @@ chmod 0644 '/www/luci-static/resources/zapret-manager/common.js'
 
 mkdir -p /www/luci-static/resources/view/zapret-manager
 chmod 0755 /www/luci-static/resources/view/zapret-manager
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/dashboard.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -48476,6 +48725,7 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/dashboard.js'
+fi
 
 cat > '/www/luci-static/resources/view/zapret-manager/doh.js' << 'ZM_INSTALLER_EOF'
 'use strict';
@@ -49565,6 +49815,70 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/doh.js'
+if [ "$ZM_INST_MODE" = compact ]; then
+cat > '/www/luci-static/resources/view/zapret-manager/awg.js' << 'ZM_COMPACT_VIEW'
+'use strict';
+'require view';
+'require rpc';
+
+var callWarp = rpc.declare({ object: 'zapret-manager', method: 'awg_action',
+	params: [ 'action', 'mode' ], expect: { '': {} } });
+
+return view.extend({
+	load: function() { return callWarp('lite_status', ''); },
+	// No polling: cron checks tunnel health on the router, even if this page is closed.
+	render: function(data) {
+		data = data || {};
+		var msg = E('p');
+		var file = E('input', { type: 'file', accept: '.conf,text/plain' });
+		var buttons = [];
+		var action = function(method, arg) {
+			buttons.forEach(function(b) { b.disabled = true; });
+			msg.textContent = 'Выполняется…';
+			return callWarp(method, arg).then(function(r) {
+				if (!r || r.error || r.ok !== true)
+					throw new Error(r && r.error || 'Роутер не подтвердил операцию');
+				location.reload();
+			}).catch(function(e) {
+				msg.textContent = e.message || 'Ошибка';
+				buttons.forEach(function(b) { b.disabled = false; });
+			});
+		};
+		var button = function(text, cb) {
+			var b = E('button', { type: 'button', class: 'cbi-button', click: cb }, text);
+			buttons.push(b); return b;
+		};
+		var panel = E('div', {}, [ E('h2', {}, 'WARP · AmneziaWG'),
+			E('p', {}, 'WARP проверяется раз в минуту. При двух сбоях подряд вернётся обычный маршрут с Zapret. После перезагрузки WARP выключен.'),
+			E('p', {}, ({ on: 'Подключён', busy: 'Выполняется проверка', fallback: 'Сбой WARP — выполнен возврат', off: 'Выключен' })[data.state] || 'Статус неизвестен'), msg ]);
+		if (data.error) { msg.textContent = data.error; return panel; }
+		if (!data.ready) {
+			panel.appendChild(E('p', {}, 'Установите совместимые пакеты AmneziaWG и netifd-протокол, затем обновите страницу.'));
+			return panel;
+		}
+		if (data.state !== 'on' && data.state !== 'busy' && data.active !== true) {
+			panel.appendChild(file);
+			panel.appendChild(button('Сохранить .conf', function() {
+				var f = file.files[0];
+				if (!f || f.size > 8192) { msg.textContent = 'Выберите .conf до 8 КиБ'; return; }
+				var r = new FileReader();
+				r.onload = function() { action('lite_import', r.result); };
+				r.onerror = function() { msg.textContent = 'Не удалось прочитать файл'; };
+				r.readAsText(f);
+			}));
+		}
+		if (data.configured && data.state !== 'busy')
+			panel.appendChild(data.active ? button('Выключить WARP', function() { action('lite_down', ''); }) :
+				button('Включить WARP', function() { action('lite_up', ''); }));
+		panel.appendChild(button('Обновить статус', function() { location.reload(); }));
+		return panel;
+	},
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+ZM_COMPACT_VIEW
+else
 cat > '/www/luci-static/resources/view/zapret-manager/awg.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -50143,7 +50457,9 @@ return view.extend({
 	}
 });
 ZM_INSTALLER_EOF
+fi
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/awg.js'
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/terminal.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -50324,6 +50640,8 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/terminal.js'
+fi
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/tailscale.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -50942,8 +51260,10 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/tailscale.js'
+fi
 
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/steer.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -54599,6 +54919,7 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/steer.js'
+fi
 
 mkdir -p /usr/share/zm-redbtn
 cat > '/usr/share/zm-redbtn/services.conf' << 'ZM_INSTALLER_EOF'
@@ -54701,6 +55022,7 @@ ZM_INSTALLER_EOF
 rm -f /usr/share/zm-redbtn/svc/geoblock_extra.lst /opt/zapret-manager-luci/lists/svc_geoblock_extra.lst
 chmod 0644 /usr/share/zm-redbtn/svc/instagram_extra.lst /usr/share/zm-redbtn/svc/whatsapp_extra.lst /usr/share/zm-redbtn/svc/google_ai_extra.lst /usr/share/zm-redbtn/svc/tiktok_extra.lst
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/hosts.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -55084,7 +55406,9 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/hosts.js'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/adblock.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -56021,7 +56345,9 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/adblock.js'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/mixomo.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -56788,6 +57114,7 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/mixomo.js'
+fi
 
 cat > '/www/luci-static/resources/view/zapret-manager/strategy.js' << 'ZM_INSTALLER_EOF'
 'use strict';
@@ -59924,6 +60251,7 @@ return view.extend({
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/strategy.js'
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/zapret2.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -60650,6 +60978,7 @@ function z2StratCard(view) {
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/zapret2.js'
+fi
 
 cat > '/www/luci-static/resources/view/zapret-manager/style.css' << 'ZM_INSTALLER_EOF'
 .zm-wrap { display: flex; flex-direction: column; gap: 16px; max-width: 1100px; }
@@ -63201,6 +63530,7 @@ body:not(.zmw-body) .zm-node.zm-node-live:not(.zm-active)::after {
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/style.css'
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/system.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -64866,7 +65196,9 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/system.js'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/thanks.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -65273,7 +65605,9 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/thanks.js'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/openwrt.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -66135,7 +66469,9 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/openwrt.js'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/monitor.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -67004,7 +67340,9 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/monitor.js'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/tgproxy.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -68037,7 +68375,9 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/tgproxy.js'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/forkozz.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -71226,9 +71566,11 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/forkozz.js'
+fi
 
 
 mkdir -p /www/luci-static/resources/bytetube
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/bytetube/common.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require baseclass';
@@ -71510,7 +71852,9 @@ return baseclass.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/bytetube/common.js'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/bytetube/presets.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require baseclass';
@@ -71586,8 +71930,10 @@ return baseclass.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/bytetube/presets.js'
+fi
 
 mkdir -p /www/luci-static/resources/view/bytetube
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/bytetube/style.css' << 'ZM_INSTALLER_EOF'
 .zm-header { display: flex; align-items: baseline; gap: 10px; margin-bottom: -4px; flex-wrap: wrap; }
 .zm-header h2 { margin: 0; font-size: 22px; font-weight: 700; }
@@ -71924,7 +72270,9 @@ html.zm-theme-dark .zm-toast-warning .zm-toast-icon { color: #9a6700; }
 .cbi-page-actions { display: none !important; }
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/bytetube/style.css'
+fi
 
+if [ "$ZM_INST_MODE" != compact ]; then
 cat > '/www/luci-static/resources/view/zapret-manager/bytetube.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -72781,7 +73129,15 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/bytetube.js'
+fi
 
+if [ "$ZM_INST_MODE" = compact ]; then
+	for _zmi_v in /www/luci-static/resources/view/zapret-manager/*.js; do
+		case "${_zmi_v##*/}" in strategy.js|doh.js|awg.js) ;; *) rm -f "$_zmi_v" ;; esac
+	done
+	rm -rf /www/zm /www/zm-webui.html /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube
+	rm -f /opt/zapret-manager-luci/state/webui.html
+fi
 _zmi_ok "Страницы LuCI записаны"
 rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 ZM_BUILD_ID="$(date +%s)"
@@ -72814,6 +73170,12 @@ _zm_rpcd_wait() {
 	done
 	return 1
 }
+mkdir -p /opt/zapret-manager-luci/state
+if [ "$ZM_INST_MODE" = compact ]; then
+	: > /opt/zapret-manager-luci/state/compact
+else
+	rm -f /opt/zapret-manager-luci/state/compact
+fi
 _zmi_say "Подключаем панель к LuCI"
 /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 if [ -x /etc/init.d/rpcd ] && command -v ubus >/dev/null 2>&1; then
@@ -72831,10 +73193,11 @@ fi
 
 _zmi_say "Проверяем пакеты, которые нужны панели"
 _zmi_pkg curl "Без него панель не сможет ничего скачивать." || true
-_zmi_pkg unzip "Без него не установятся Zapret и Mixomo." || true
+[ "$ZM_INST_MODE" = compact ] || _zmi_pkg unzip "Без него не установятся Zapret и Mixomo." || true
 _zmi_say "Записываем файлы Web UI"
 
 
+if [ "$ZM_INST_MODE" != compact ]; then
 mkdir -p /www/zm
 chmod 0755 /www/zm
 cat > '/www/zm/app.js' << 'ZM_INSTALLER_EOF'
@@ -79551,9 +79914,10 @@ ZM_INSTALLER_EOF
 ZMW_BUILD="$(date +%s)"
 sed -i -e "s/__ZMW_BUILD__/$ZMW_BUILD/g" -e "s/__ZMW_VER__/$ZM_NEW_VER/g" /www/zm/app.js /www/zm/app.css /www/zm-webui.html
 chmod 0644 /www/zm/app.js /www/zm/app.css /www/zm-webui.html
+fi
 mkdir -p /etc/crontabs 2>/dev/null || true
 [ -f /etc/crontabs/root ] || : > /etc/crontabs/root 2>/dev/null || true
-sed -i '/# zm-rpcd-watch$/d' /etc/crontabs/root 2>/dev/null || true
+sed -i '/# zm-rpcd-watch$/d; /# zm-warp-lite$/d' /etc/crontabs/root 2>/dev/null || true
 if [ -s /opt/zapret-manager-luci/state/cron.saved ]; then
 	while IFS= read -r _zm_l; do
 		[ -n "$_zm_l" ] || continue
@@ -79562,7 +79926,10 @@ if [ -s /opt/zapret-manager-luci/state/cron.saved ]; then
 	rm -f /opt/zapret-manager-luci/state/cron.saved
 	_zmi_ok "Расписание панели восстановлено из сохранённых настроек"
 fi
-if [ -f /opt/zapret-manager-luci/state/watch.off ]; then
+if [ "$ZM_INST_MODE" = compact ]; then
+	sed -i '/# zm-versions$/d; /# zm-awgfix$/d; /# zm-autoclean$/d' /etc/crontabs/root
+	printf '%s\n' '* * * * * [ -f /tmp/zapret-manager-luci/warp-lite/active ] && /opt/zapret-manager-luci/backend.sh awg_action lite_tick >/dev/null 2>&1 # zm-warp-lite' >> /etc/crontabs/root
+elif [ -f /opt/zapret-manager-luci/state/watch.off ]; then
 	_zmi_ok "Фоновые проверки выключены в «Системе» — сторож панели не включаем"
 else
 	_zm_wl="$(/opt/zapret-manager-luci/backend.sh watch_cron_line 2>/dev/null | head -n 1)"
@@ -79570,8 +79937,8 @@ else
 	echo "$_zm_wl" >> /etc/crontabs/root 2>/dev/null || true
 fi
 grep -q ' # zm-stats$' /etc/crontabs/root 2>/dev/null && sed -i '/ # zm-stats$/d' /etc/crontabs/root 2>/dev/null
-ZM_NO_CRON_RESTART=1 /opt/zapret-manager-luci/backend.sh versions_cron_sync >/dev/null 2>&1 || true
-ZM_NO_CRON_RESTART=1 /opt/zapret-manager-luci/backend.sh steer_action lists_cron x >/dev/null 2>&1 || true
+[ "$ZM_INST_MODE" = compact ] || ZM_NO_CRON_RESTART=1 /opt/zapret-manager-luci/backend.sh versions_cron_sync >/dev/null 2>&1 || true
+[ "$ZM_INST_MODE" = compact ] || ZM_NO_CRON_RESTART=1 /opt/zapret-manager-luci/backend.sh steer_action lists_cron x >/dev/null 2>&1 || true
 case "$(uci -q get system.@system[0].cronloglevel)" in
 	''|5|8)
 	uci -q set system.@system[0].cronloglevel='9' && uci -q commit system ;;
@@ -79580,12 +79947,12 @@ if [ -x /etc/init.d/cron ]; then
 	/etc/init.d/cron enable >/dev/null 2>&1 || true
 	/etc/init.d/cron restart >/dev/null 2>&1 || true
 fi
-if [ -s /opt/zapret-manager-luci/state/ui.theme ]; then
+if [ "$ZM_INST_MODE" != compact ] && [ -s /opt/zapret-manager-luci/state/ui.theme ]; then
 	case "$(cat /opt/zapret-manager-luci/state/ui.theme 2>/dev/null)" in minimal) echo micro > /opt/zapret-manager-luci/state/ui.theme ;; blocks) echo contrast > /opt/zapret-manager-luci/state/ui.theme ;; esac
 	cp -f /opt/zapret-manager-luci/state/ui.theme /www/zm/theme.txt 2>/dev/null || true
 	chmod 0644 /www/zm/theme.txt 2>/dev/null || true
 fi
-if [ -s /opt/zapret-manager-luci/state/ui.look ]; then
+if [ "$ZM_INST_MODE" != compact ] && [ -s /opt/zapret-manager-luci/state/ui.look ]; then
 	cp -f /opt/zapret-manager-luci/state/ui.look /www/zm/look.json 2>/dev/null || true
 	chmod 0644 /www/zm/look.json 2>/dev/null || true
 fi
@@ -79593,12 +79960,16 @@ fi
 _zmi_ok "Файлы Web UI записаны"
 ZMW_OK=1
 ZMW_P=7788
-if [ -s /opt/zapret-manager-luci/state/webui ]; then
+if [ "$ZM_INST_MODE" = compact ]; then
+	ZMW_OK=2
+elif [ -s /opt/zapret-manager-luci/state/webui ]; then
 	_zm_p="$(sed -n 's/^port=\([0-9][0-9]*\)$/\1/p' /opt/zapret-manager-luci/state/webui | head -n 1)"
 	[ -n "$_zm_p" ] && [ "${#_zm_p}" -le 5 ] && [ "$_zm_p" -ge 1 ] 2>/dev/null && [ "$_zm_p" -le 65535 ] && ZMW_P="$_zm_p"
 	grep -qx 'on=0' /opt/zapret-manager-luci/state/webui && ZMW_OK=2
 fi
-if [ "$ZMW_OK" = 2 ]; then
+if [ "$ZM_INST_MODE" = compact ]; then
+	if uci -q get uhttpd.zmweb >/dev/null; then uci delete uhttpd.zmweb; uci commit uhttpd; fi
+elif [ "$ZMW_OK" = 2 ]; then
 	_zmi_say "Web UI выключен в «Система» — оставляем выключенным"
 	mv -f /www/zm-webui.html /opt/zapret-manager-luci/state/webui.html 2>/dev/null || true
 	if uci -q get uhttpd.zmweb >/dev/null; then uci -q delete uhttpd.zmweb; uci commit uhttpd; fi
@@ -79642,6 +80013,7 @@ if [ "$ZMW_OK" = 1 ] && uci -q get uhttpd.zmweb.listen_https | grep -q ':7789'; 
 fi
 rm -f /www/zm/https.txt
 
+if [ "$ZM_INST_MODE" != compact ]; then
 if [ -x /usr/bin/netshift ] && [ -f /usr/lib/netshift/constants.sh ] && ! _zmi_has netshift && ! _zmi_has luci-app-netshift; then
 	_zmi_say "Сверяем настройки Forkozz с новой версией панели"
 	if /opt/zapret-manager-luci/backend.sh forkop_device_setup apply >/dev/null 2>&1; then _zmi_ok "Настройки Forkozz в порядке"
@@ -79730,6 +80102,7 @@ if [ "${_zm_rh:-0}" -gt 0 ] 2>/dev/null; then
 fi
 if [ -n "$_zm_cl_s" ]; then _zmi_ok "Освобождено: флеш ${_zm_cl_f:-0} КБ, /tmp ${_zm_cl_t:-0} КБ. Панель занимает на флеше ${_zm_cl_s} КБ"
 else _zmi_ok "Готово"; fi
+fi
 
 ZMW_PORT="$(uci -q get uhttpd.zmweb.listen_http | tr ' ' '\n' | head -n1 | sed 's/.*://')"
 ZMW_IP="$(/opt/zapret-manager-luci/backend.sh lan_ip 2>/dev/null || true)"
@@ -79770,7 +80143,9 @@ if [ "$ZM_INST_MODE" = pc ]; then
 	: > /opt/zapret-manager-luci/state/ui.pc
 	_zmi_ok "На роутере — только основа панели, в оперативной памяти: $(du -sk "$_zmi_ui" 2>/dev/null | awk '{ print $1 }') КБ"
 fi
-( /opt/zapret-manager-luci/backend.sh zm_stats_hit ) >/dev/null 2>&1 </dev/null &
+if [ "$ZM_INST_MODE" != compact ]; then
+	( /opt/zapret-manager-luci/backend.sh zm_stats_hit ) >/dev/null 2>&1 </dev/null &
+fi
 _zm_login_restart() {
 	if [ -x /etc/init.d/rpcd ]; then
 		/etc/init.d/rpcd restart >/dev/null 2>&1 || true
@@ -79815,6 +80190,10 @@ if [ -x /etc/init.d/rpcd ] || [ -x /etc/init.d/uhttpd ]; then
 		if _zm_login_ok; then _zmi_ok "rpcd и uhttpd перезапущены, вход в панель отвечает быстро"
 		else _zmi_warn "Вход в панель всё ещё отвечает медленно — выполните: /etc/init.d/rpcd restart; sleep 3; /etc/init.d/uhttpd restart"; fi
 	fi
+fi
+if [ "$ZM_INST_MODE" = compact ]; then
+	echo "Готово: LuCI → Службы → Zapret Manager (Zapret, DoH, WARP)"
+	exit 0
 fi
 if [ "$ZMW_OK" = 1 ]; then _zmi_ok "Web UI включён на порту ${ZMW_PORT:-7788}"
 elif [ "$ZMW_OK" = 2 ]; then _zmi_ok "Web UI выключен — включить его и сменить порт можно в LuCI: Zapret Manager → Система → Web UI"
