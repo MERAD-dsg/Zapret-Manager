@@ -37210,12 +37210,6 @@ do_awg_create() {
 	uci set "network.$p.public_key=$pub" || return 1
 	[ -z "$psk" ] || uci set "network.$p.preshared_key=$psk" || return 1
 	for a in $(echo "${allowed:-0.0.0.0/0, ::/0}" | tr ',' ' '); do
-		if [ -n "$managed" ]; then
-			case "$a" in
-				0.0.0.0/0) uci add_list "network.$p.allowed_ips=0.0.0.0/1" && uci add_list "network.$p.allowed_ips=128.0.0.0/1" || return 1; continue ;;
-				::/0) uci add_list "network.$p.allowed_ips=::/1" && uci add_list "network.$p.allowed_ips=8000::/1" || return 1; continue ;;
-			esac
-		fi
 		uci add_list "network.$p.allowed_ips=$a" || return 1
 	done
 	uci set "network.$p.endpoint_host=$host" || return 1
@@ -37471,16 +37465,176 @@ _zml_owned() {
 	[ "$(uci -q get "network.$_zml_name.zm_compact")" = 1 ]
 }
 
-_zml_probe() {
-	local dev info
+# Private routing state. Do not change the router's main default routes.
+_zml_table=18903
+_zml_mark=0x20000000
+_zml_nft=zm_warp_clients
+_zml_devices=/opt/zapret-manager-luci/state/warp-clients
+
+_zml_v6() { [ "$(uci -q get "network.$_zml_name.zm_compact_v6")" = 1 ]; }
+
+_zml_prepare_peer() {
+	local peer
+	peer="$(_awg_peer_sec "$_zml_name")"
+	[ -n "$peer" ] && [ "$(uci -q get "network.$_zml_name.auto")" = 0 ] || return 1
+	[ "$(uci -q get "network.$peer.route_allowed_ips")" = 0 ] && return 0
+	# Migrate the old full-tunnel profile, keeping its keys and AllowedIPs.
+	[ -z "$(uci changes network)" ] || return 1
+	uci set "network.$peer.route_allowed_ips=0" && uci commit network || return 1
+	ubus call network reload >/dev/null 2>&1
+}
+
+_zml_policy_free() {
+	local f rules
+	nft list table inet "$_zml_nft" >/dev/null 2>&1 && return 1
+	for f in -4 -6; do
+		rules="$(ip "$f" rule show 2>/dev/null)" || return 1
+		printf '%s\n' "$rules" | grep -qE "^1904[012]:|lookup $_zml_table([[:space:]]|$)|fwmark $_zml_mark([/[:space:]]|$)" && return 1
+		[ -z "$(ip "$f" route show table "$_zml_table" 2>/dev/null)" ] || return 1
+	done
+	return 0
+}
+
+_zml_dev() {
+	local info
 	info="$(ifstatus "$_zml_name" 2>/dev/null)" || return 1
-	dev="$(printf '%s' "$info" | jsonfilter -e '@.l3_device')"
-	[ -n "$dev" ] && [ "$(printf '%s' "$info" | jsonfilter -e '@.up')" = true ] || return 1
-	ip -4 route get 1.1.1.1 2>/dev/null | grep -Fq " dev $dev " || return 1
-	ping -4 -I "$dev" -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || return 1
+	[ "$(printf '%s' "$info" | jsonfilter -e '@.up')" = true ] &&
+		printf '%s' "$info" | jsonfilter -e '@.l3_device'
+}
+
+_zml_mac_ok() {
+	[ "${#1}" -eq 17 ] && [ "$1" != 00:00:00:00:00:00 ] &&
+		printf '%s\n' "$1" | grep -qxE '[0-9a-f][02468ace](:[0-9a-f]{2}){5}'
+}
+
+_zml_set_load() {
+	local file="$1" items
+	[ -r "$file" ] || file=/dev/null
+	items="$(awk '/^[0-9a-f][02468ace]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/ && $0 != "00:00:00:00:00:00" && !seen[$0]++ { printf "%s%s", (n++ ? ", " : ""), $0 }' "$file")"
+	{
+		printf 'flush set inet %s selected\n' "$_zml_nft"
+		[ -z "$items" ] || printf 'add element inet %s selected { %s }\n' "$_zml_nft" "$items"
+	} | nft -f -
+}
+
+_zml_policy_install() {
+	local dev="$1" f lan="" it family="meta nfproto ipv4" mask="$_zml_mark/$_zml_mark"
+	[ "$dev" = "$_zml_name" ] || return 1
+	for it in $(_zm_lan_devs); do
+		case "$it" in ''|*[!a-zA-Z0-9_.:@-]*) return 1 ;; esac
+		lan="${lan:+$lan, }\"$it\""
+	done
+	[ -n "$lan" ] || return 1
+	_zml_v6 && family=""
+	: > "$_zml_run/policy" || return 1
+	for f in -4 -6; do
+		[ "$f" = -4 ] || _zml_v6 || continue
+		ip "$f" route add default dev "$dev" table "$_zml_table" &&
+			ip "$f" rule add pref 19040 oif "$dev" lookup "$_zml_table" &&
+			ip "$f" rule add pref 19041 fwmark "$mask" lookup main suppress_prefixlength 0 &&
+			ip "$f" rule add pref 19042 fwmark "$mask" lookup "$_zml_table" || return 1
+	done
+	# Mark only forwarded packets arriving on LAN with one of the selected MACs.
+	# Priority after DNAT allows the rules to preserve access to local destinations.
+	nft -f - <<-EOF_NFT
+		table inet $_zml_nft {
+			set selected { type ether_addr; }
+			set lan { type ifname; elements = { $lan }; }
+			chain steer {
+				type filter hook prerouting priority -90; policy accept;
+				iifname @lan $family ether saddr @selected meta mark set meta mark | $_zml_mark counter
+			}
+		}
+	EOF_NFT
+}
+
+_zml_policy_remove() {
+	local f mask="$_zml_mark/$_zml_mark"
+	[ -f "$_zml_run/policy" ] || return 0
+	nft delete table inet "$_zml_nft" >/dev/null 2>&1 || :
+	for f in -4 -6; do
+		ip "$f" rule del pref 19042 fwmark "$mask" lookup "$_zml_table" 2>/dev/null || :
+		ip "$f" rule del pref 19041 fwmark "$mask" lookup main suppress_prefixlength 0 2>/dev/null || :
+		ip "$f" rule del pref 19040 oif "$_zml_name" lookup "$_zml_table" 2>/dev/null || :
+		ip "$f" route del default dev "$_zml_name" table "$_zml_table" 2>/dev/null || :
+	done
+	# If cleanup was partial, leave the ownership marker for the next cron tick.
+	_zml_policy_free && rm -f "$_zml_run/policy"
+}
+
+_zml_set_device() {
+	local mac="${1%|*}" val="${1##*|}" src="$_zml_devices"
+	if ! _zml_mac_ok "$mac" || [ "$mac|$val" != "$1" ]; then
+		_zml_error 'Некорректный MAC-адрес'; return 1
+	fi
+	case "$val" in 0|1) ;; *) _zml_error 'Ожидается 0 или 1'; return 1 ;; esac
+	[ -r "$src" ] || src=/dev/null
+	if { [ "$val" = 1 ] && grep -qxF "$mac" "$src"; } ||
+		{ [ "$val" = 0 ] && ! grep -qxF "$mac" "$src"; }; then
+		echo '{"ok":true}'; return 0
+	fi
+	if [ "$val" = 1 ] && [ "$(wc -l < "$src")" -ge 128 ]; then
+		_zml_error 'Можно выбрать не более 128 устройств'; return 1
+	fi
+	_zml_edit_tmp="$(mktemp "$_zml_devices.XXXXXX")" || return 1
+	if ! { awk -v m="$mac" '$0 != m' "$src" && { [ "$val" = 0 ] || printf '%s\n' "$mac"; }; } > "$_zml_edit_tmp"; then
+		_zml_error 'Не удалось записать список'; return 1
+	fi
+	if [ -f "$_zml_run/active" ] && ! _zml_set_load "$_zml_edit_tmp" >/dev/null 2>&1; then
+		_zml_error 'Правило WARP не обновилось'; return 1
+	fi
+	if ! mv -f "$_zml_edit_tmp" "$_zml_devices"; then
+		[ ! -f "$_zml_run/active" ] || _zml_set_load "$src" >/dev/null 2>&1
+		_zml_error 'Не удалось сохранить список'; return 1
+	fi
+	echo '{"ok":true}'
+}
+
+_zml_device_json() {
+	local lan lease dev
+	lan="$(_zm_lan_devs)"
+	lease="$(uci -q get 'dhcp.@dnsmasq[0].leasefile')"
+	{
+		[ ! -s "$_zml_devices" ] || awk '{ print "S", tolower($1) }' "$_zml_devices"
+		for dev in $lan; do
+			ip -4 neigh show dev "$dev" 2>/dev/null
+			ip -6 neigh show dev "$dev" 2>/dev/null
+		done | awk '!/ (FAILED|INCOMPLETE)( |$)/ {for(i=1;i<NF;i++) if($i=="lladdr") print "N", tolower($(i+1)) }'
+		[ ! -r "${lease:-/tmp/dhcp.leases}" ] || awk -v now="$(date +%s)" \
+			'$1==0 || $1>now { print "D", tolower($2), $4 }' "${lease:-/tmp/dhcp.leases}"
+	} | awk -v names="$OW_NAMES" '
+		function j(s, out,i,c) {
+			gsub(/[[:cntrl:]]/, " ", s)
+			for (i=1;i<=length(s);i++) { c=substr(s,i,1); if(c=="\\" || c=="\"") out=out "\\"; out=out c }
+			return out
+		}
+		BEGIN { if (names != "") while ((getline l < names)>0) { sub(/\t/," ",l); m=l; sub(/ .*/,"",m); sub(/^[^ ]+ /,"",l); alias[tolower(m)]=l } }
+		$2 !~ /^[0-9a-f][02468ace]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/ || $2 == "00:00:00:00:00:00" { next }
+		{ m=$2; if (!seen[m]++ && n<256) order[++n]=m;
+		  if ($1=="S") selected[m]=1; else online[m]=1;
+		  if ($1=="D" && $3!="*") dhcp[m]=$3 }
+		END {
+			printf "["
+			for(i=1;i<=n;i++) { m=order[i]; name=alias[m]?alias[m]:dhcp[m];
+				printf "%s{\"mac\":\"%s\",\"name\":\"%s\",\"selected\":%s,\"seen\":%s}",
+					(i>1?",":""),m,j(name==""?m:name),(selected[m]?"true":"false"),(online[m]?"true":"false") }
+			printf "]"
+		}'
+}
+
+_zml_probe() {
+	local dev
+	dev="$(_zml_dev)"
+	[ "$dev" = "$_zml_name" ] || return 1
+	nft list set inet "$_zml_nft" selected >/dev/null 2>&1 || return 1
 	nft list chain inet fw4 forward_zmwarplite >/dev/null 2>&1 || return 1
-	if [ "$(uci -q get "network.$_zml_name.zm_compact_v6")" = 1 ]; then
-		ip -6 route get 2606:4700:4700::1111 2>/dev/null | grep -Fq " dev $dev " &&
+	# Bound router probes must use AWG; the mark policy must also select it.
+	ip -4 route get 1.1.1.1 oif "$dev" 2>/dev/null | grep -Fq " dev $dev " &&
+		ip -4 route get 1.1.1.1 mark "$_zml_mark" 2>/dev/null | grep -Fq " dev $dev " &&
+		ping -4 -I "$dev" -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || return 1
+	if _zml_v6; then
+		ip -6 route get 2606:4700:4700::1111 oif "$dev" 2>/dev/null | grep -Fq " dev $dev " &&
+			ip -6 route get 2606:4700:4700::1111 mark "$_zml_mark" 2>/dev/null | grep -Fq " dev $dev " &&
 			ping -6 -I "$dev" -c 1 -W 2 2606:4700:4700::1111 >/dev/null 2>&1
 	else
 		! _zml_native_v6
@@ -37493,7 +37647,8 @@ _zml_zapret_running() { pgrep -f '/opt/zapre[t]/' >/dev/null 2>&1; }
 _zml_start_zapret() { /etc/init.d/zapret start >/dev/null 2>&1; }
 
 _zml_down() {
-	local reason="$1" i=0
+	local reason="$1" i=0 policy_rc=0
+	_zml_policy_remove || policy_rc=1
 	_zml_owned || return 1
 	ifdown "$_zml_name" >/dev/null 2>&1 || { _zml_link_exists && return 1; }
 	# netifd teardown can be asynchronous. Don't signal fallback before routes are withdrawn.
@@ -37501,6 +37656,7 @@ _zml_down() {
 		[ "$i" -lt 5 ] || return 1
 		sleep 1; i=$((i + 1))
 	done
+	[ "$policy_rc" = 0 ] || return 1
 	if ! _zml_zapret_running; then
 		_zml_start_zapret || logger -t zapret-manager 'WARP Lite: не удалось запустить Zapret'
 	fi
@@ -37512,7 +37668,7 @@ _zml_down() {
 _zml_cron_ready() { grep -qF "$_zml_cron" /etc/crontabs/root 2>/dev/null && pidof crond >/dev/null 2>&1; }
 
 _zml_up() {
-	local i=0
+	local i=0 dev failing='WARP не ответил'
 	_zml_owned || { _zml_error 'Сначала загрузите .conf'; return 1; }
 	_zml_cron_ready || {
 		_zml_error 'Не работает расписание отката (cron)'; return 1;
@@ -37522,10 +37678,16 @@ _zml_up() {
 	}
 	_test_running && { _zml_error 'Дождитесь окончания теста Zapret'; return 1; }
 	[ -f "$_zml_run/active" ] && { echo '{"ok":true}'; return 0; }
-	if [ "$(uci -q get "network.$_zml_name.zm_compact_v6")" != 1 ] &&
-		_zml_native_v6; then
+	if ! _zml_v6 && _zml_native_v6; then
 		_zml_error 'На роутере есть маршрут IPv6, а профиль AWG только IPv4'; return 1
 	fi
+	if [ "$(uci -q get 'firewall.@defaults[0].flow_offloading')" = 1 ]; then
+		_zml_error 'Выключите Flow offloading в LuCI → Сеть → Межсетевой экран'; return 1
+	fi
+	if _zml_link_exists || ! _zml_prepare_peer; then
+		_zml_error 'Сначала выключите интерфейс zmwarplite и сохраните изменения сети в LuCI'; return 1
+	fi
+	_zml_policy_free || { _zml_error 'Таблица или правила маршрутизации WARP уже заняты'; return 1; }
 	: > "$_zml_run/active" || return 1
 	if _test_running; then
 		rm -f "$_zml_run/active"
@@ -37533,16 +37695,25 @@ _zml_up() {
 	fi
 	if ifup "$_zml_name" >/dev/null 2>&1; then
 		while [ "$i" -lt 4 ]; do
-			if _zml_probe; then
-				printf 'on\n' > "$_zml_run/state"
-				echo '{"ok":true}'
-				return 0
+			dev="$(_zml_dev)"
+			if [ -n "$dev" ]; then
+				if [ ! -f "$_zml_run/policy" ] && ! _zml_policy_install "$dev" >/dev/null 2>&1; then
+					failing='Не удалось создать правила устройств (проверьте ip-full и nftables)'; break
+				fi
+				if _zml_probe; then
+					if ! _zml_set_load "$_zml_devices" >/dev/null 2>&1; then
+						failing='Не удалось применить список устройств'; break
+					fi
+					printf 'on\n' > "$_zml_run/state"
+					echo '{"ok":true}'
+					return 0
+				fi
 			fi
 			i=$((i + 1)); sleep 1
 		done
 	fi
 	if _zml_down fallback; then
-		_zml_error 'WARP не ответил: возвращён обычный маршрут с Zapret'
+		_zml_error "$failing: возвращён обычный маршрут с Zapret"
 	else
 		_zml_error 'Не удалось выключить WARP; cron повторит попытку'
 		printf '2\n' > "$_zml_run/miss"
@@ -37565,21 +37736,23 @@ _zml_tick() {
 _zml_error() { printf '{"error":"%s"}\n' "$1"; }
 
 _zml_unlock() {
+	[ -z "$_zml_edit_tmp" ] || rm -f "$_zml_edit_tmp"
 	rm -f "$_zml_run/lock/profile" "$_zml_run/lock/kv" "$_zml_run/lock/parsed" "$_zml_run/lock/pid"
 	rmdir "$_zml_run/lock"
 }
 
 _zml_action() (
-	local action="$1" conf="$2" state owner
+	local action="$1" conf="$2" state owner _zml_edit_tmp=""
 	[ -f "$_zml_flag" ] || { _zml_error 'Нужна установка в режиме compact'; return 1; }
 	if [ "$action" = lite_status ]; then
 		state="$(cat "$_zml_run/state" 2>/dev/null)"
 		case "$state" in on|fallback) ;; *) state=off ;; esac
 		[ -d "$_zml_run/lock" ] && state=busy
-		printf '{"state":"%s","ready":%s,"configured":%s,"active":%s}\n' "$state" \
+		printf '{"state":"%s","ready":%s,"configured":%s,"active":%s,"devices":%s}\n' "$state" \
 			"$(_awg_installed && _awg_proto_ok && command -v fw4 >/dev/null 2>&1 && echo true || echo false)" \
 			"$(_zml_owned && echo true || echo false)" \
-			"$([ -f "$_zml_run/active" ] && echo true || echo false)"
+			"$([ -f "$_zml_run/active" ] && echo true || echo false)" \
+			"$(_zml_device_json)"
 		return 0
 	fi
 	umask 077
@@ -37597,6 +37770,7 @@ _zml_action() (
 	trap 'exit 1' HUP INT TERM
 	case "$action" in
 		lite_import) _zml_import "$conf" ;;
+		lite_device) _zml_set_device "$conf" ;;
 		lite_up) _zml_up ;;
 		lite_down)
 			_zml_down off || { _zml_error 'Не удалось отключить WARP'; return 1; }
@@ -37648,7 +37822,7 @@ _zml_import() {
 		case "$addr" in *:*) v6=1 ;; *) _zml_error 'Для ::/0 нужен IPv6 в Address'; return 1 ;; esac ;;
 	esac
 	[ -z "$(uci changes network)$(uci changes firewall)" ] || { _zml_error 'Сохраните или отмените неприменённые изменения сети и firewall в LuCI'; return 1; }
-	if do_awg_create "$_zml_name" 1 1 "$f" "$v6" >/dev/null 2>&1 && _zml_owned; then
+	if do_awg_create "$_zml_name" 0 1 "$f" "$v6" >/dev/null 2>&1 && _zml_owned; then
 		printf 'off\n' > "$_zml_run/state"
 		echo '{"ok":true}'
 	else
@@ -37660,7 +37834,7 @@ _zml_import() {
 
 awg_action() {
 	local action="$1" mode="$2" i name route fw conf ep
-	case "$action" in lite_status|lite_import|lite_up|lite_down|lite_tick) _zml_action "$action" "$mode"; return $? ;; esac
+	case "$action" in lite_status|lite_import|lite_device|lite_up|lite_down|lite_tick) _zml_action "$action" "$mode"; return $? ;; esac
 	case "$action" in
 		install|update|remove|gen|create|pick|replace|regen)
 			_job_alive awg && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
@@ -49831,9 +50005,9 @@ return view.extend({
 		data = data || {};
 		var msg = E('p');
 		var file = E('input', { type: 'file', accept: '.conf,text/plain' });
-		var buttons = [];
-		var action = function(method, arg) {
-			buttons.forEach(function(b) { b.disabled = true; });
+		var controls = [];
+		var action = function(method, arg, undo) {
+			controls.forEach(function(c) { c.node.disabled = true; });
 			msg.textContent = 'Выполняется…';
 			return callWarp(method, arg).then(function(r) {
 				if (!r || r.error || r.ok !== true)
@@ -49841,14 +50015,16 @@ return view.extend({
 				location.reload();
 			}).catch(function(e) {
 				msg.textContent = e.message || 'Ошибка';
-				buttons.forEach(function(b) { b.disabled = false; });
+				controls.forEach(function(c) { c.node.disabled = c.initiallyDisabled; });
+				if (undo) undo();
 			});
 		};
 		var button = function(text, cb) {
 			var b = E('button', { type: 'button', class: 'cbi-button', click: cb }, text);
-			buttons.push(b); return b;
+			controls.push({ node: b, initiallyDisabled: false }); return b;
 		};
 		var panel = E('div', {}, [ E('h2', {}, 'WARP · AmneziaWG'),
+			E('p', {}, 'Через WARP идут только отмеченные устройства, если туннель включён. Остальные — через провайдера и Zapret.'),
 			E('p', {}, 'WARP проверяется раз в минуту. При двух сбоях подряд вернётся обычный маршрут с Zapret. После перезагрузки WARP выключен.'),
 			E('p', {}, ({ on: 'Подключён', busy: 'Выполняется проверка', fallback: 'Сбой WARP — выполнен возврат', off: 'Выключен' })[data.state] || 'Статус неизвестен'), msg ]);
 		if (data.error) { msg.textContent = data.error; return panel; }
@@ -49869,8 +50045,31 @@ return view.extend({
 		}
 		if (data.configured && data.state !== 'busy')
 			panel.appendChild(data.active ? button('Выключить WARP', function() { action('lite_down', ''); }) :
-				button('Включить WARP', function() { action('lite_up', ''); }));
-		panel.appendChild(button('Обновить статус', function() { location.reload(); }));
+				button('Включить WARP для выбранных', function() { action('lite_up', ''); }));
+		panel.appendChild(E('h3', {}, 'Устройства домашней сети'));
+		var devices = Array.isArray(data.devices) ? data.devices : [];
+		if (!devices.length)
+			panel.appendChild(E('p', {}, 'Устройства пока не обнаружены. Подключите их и обновите список.'));
+		else {
+			var rows = devices.map(function(d) {
+				var toggle = E('input', { type: 'checkbox', role: 'switch', 'aria-label': 'WARP: ' + (d.name || d.mac) });
+				toggle.checked = d.selected === true;
+				toggle.disabled = data.state === 'busy';
+				controls.push({ node: toggle, initiallyDisabled: toggle.disabled });
+				toggle.addEventListener('change', function() {
+					action('lite_device', d.mac + '|' + (toggle.checked ? '1' : '0'),
+						function() { toggle.checked = d.selected === true; });
+				});
+				var label = d.name || d.mac;
+				var detail = (label === d.mac ? '' : d.mac) + (d.seen ? '' : ' · не обнаружено');
+				return E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, [ label, detail ? E('small', {}, [ ' ' + detail ]) : '' ]),
+					E('td', { 'class': 'td' }, [ E('label', {}, [ toggle, ' WARP' ]) ])
+				]);
+			});
+			panel.appendChild(E('table', { 'class': 'table' }, rows));
+		}
+		panel.appendChild(button('Обновить статус и устройства', function() { location.reload(); }));
 		return panel;
 	},
 	handleSaveApply: null,
